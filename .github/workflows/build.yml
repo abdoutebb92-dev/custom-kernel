@@ -1,4 +1,4 @@
-name: Inspect Hot 60i kernel source
+name: Build experimental Hot 60i kernel (KVM)
 
 on:
   workflow_dispatch:
@@ -7,83 +7,110 @@ permissions:
   contents: read
 
 jobs:
-  inspect-source:
+  build-kernel:
     runs-on: ubuntu-22.04
-    timeout-minutes: 90
+    timeout-minutes: 180
+    env:
+      ARCH: arm64
+      SUBARCH: arm64
+      KERNEL_ROOT: source/kernel-6.6
+      BUILD_JOBS: "2"
+
     steps:
       - name: Check out repository
         uses: actions/checkout@v4
 
-      - name: Download and extract official source
+      - name: Free runner disk space
         run: |
-          set -euo pipefail
-          mkdir -p source artifacts
-          curl -fL --retry 3 --connect-timeout 30 \
-            'https://d1wd32b69guoqm.cloudfront.net/opensource/android15_kernel_MT6769.tar.gz' \
-            -o /tmp/kernel-source.tar.gz
+          set -euxo pipefail
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc
+          df -h
+
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends             bc bison build-essential ccache curl flex git libelf-dev             libssl-dev lld llvm clang make pahole python3 rsync unzip zip             device-tree-compiler dwarves
+          clang --version
+          ld.lld --version
+          make --version
+
+      - name: Download and extract kernel source
+        run: |
+          set -euxo pipefail
+          mkdir -p source artifacts package
+          curl -fL --retry 4 --connect-timeout 30             'https://d1wd32b69guoqm.cloudfront.net/opensource/android15_kernel_MT6769.tar.gz'             -o /tmp/kernel-source.tar.gz
           tar -xzf /tmp/kernel-source.tar.gz -C source
-          echo "Archive downloaded and extracted."
+          test -f "$KERNEL_ROOT/Makefile"
+          test -f "$KERNEL_ROOT/arch/arm64/configs/gki_defconfig"
+          echo "Source extracted: $KERNEL_ROOT"
 
-      - name: Inventory build and device configuration files
+      - name: Configure GKI baseline and enable KVM
+        working-directory: source/kernel-6.6
         run: |
-          set -euo pipefail
-          root=source/kernel-6.6
-          {
-            echo "=== Extracted top-level entries ==="
-            find source -mindepth 1 -maxdepth 2 -print | sort | head -1000
-            echo
-            echo "=== Defconfig files ==="
-            find source -type f -path '*/arch/arm64/configs/*' -name '*defconfig' -print | sort
-            echo
-            echo "=== Build/configuration files ==="
-            find source -type f \( \
-              -name 'build.config*' -o -name 'BoardConfig*.mk' -o \
-              -name 'Android.mk' -o -name 'Android.bp' -o \
-              -name 'Kconfig*' -o -name '*.config' -o \
-              -name 'Makefile' -o -name '*.mk' \
-            \) -print | sort | head -10000
-          } > artifacts/source-inventory.txt
+          set -euxo pipefail
+          make O="$GITHUB_WORKSPACE/out" ARCH=arm64 LLVM=1 gki_defconfig
+
+          scripts/config --file "$GITHUB_WORKSPACE/out/.config"             --enable IKCONFIG             --enable IKCONFIG_PROC             --enable MODULES             --enable MODULE_UNLOAD             --enable VIRTUALIZATION             --enable KVM             --enable KVM_ARM_HOST             --module MTK_GZVM
+
+          make O="$GITHUB_WORKSPACE/out" ARCH=arm64 LLVM=1 olddefconfig
+
+          cp "$GITHUB_WORKSPACE/out/.config" "$GITHUB_WORKSPACE/artifacts/kernel.config"
 
           {
-            echo "=== ARM64 defconfig contents ==="
-            for f in "$root"/arch/arm64/configs/*defconfig; do
-              [ -f "$f" ] || continue
-              echo
-              echo "----- $f -----"
-              cat "$f"
+            echo "=== Required options after olddefconfig ==="
+            for option in IKCONFIG IKCONFIG_PROC MODULES VIRTUALIZATION KVM KVM_ARM_HOST MTK_GZVM ARCH_MEDIATEK; do
+              grep -E "^(CONFIG_${option}=|# CONFIG_${option} is not set)"                 "$GITHUB_WORKSPACE/out/.config" || true
             done
-            echo
-            echo "=== Top-level build.config contents ==="
-            for f in "$root"/build.config*; do
-              [ -f "$f" ] || continue
-              echo
-              echo "----- $f -----"
-              cat "$f"
-            done
-          } > artifacts/config-contents.txt
+          } | tee "$GITHUB_WORKSPACE/artifacts/config-check.txt"
+
+          grep -q '^CONFIG_KVM=y$' "$GITHUB_WORKSPACE/out/.config"
+          grep -q '^CONFIG_IKCONFIG=y$' "$GITHUB_WORKSPACE/out/.config"
+          grep -q '^CONFIG_IKCONFIG_PROC=y$' "$GITHUB_WORKSPACE/out/.config"
+
+      - name: Build ARM64 kernel image and modules
+        working-directory: source/kernel-6.6
+        run: |
+          set -euxo pipefail
+          make O="$GITHUB_WORKSPACE/out"             ARCH=arm64 LLVM=1             -j"$BUILD_JOBS"             Image modules dtbs
+
+          test -s "$GITHUB_WORKSPACE/out/arch/arm64/boot/Image"
+          cp "$GITHUB_WORKSPACE/out/arch/arm64/boot/Image"             "$GITHUB_WORKSPACE/artifacts/Image"
+
+          make O="$GITHUB_WORKSPACE/out"             ARCH=arm64 LLVM=1             INSTALL_MOD_PATH="$GITHUB_WORKSPACE/package/modules"             modules_install
 
           {
-            echo "=== Mediatek-related paths ==="
-            find "$root" -iname '*mediatek*' -o -iname '*mtk*' -o -iname '*mt6769*' | sort | head -5000
-            echo
-            echo "=== References to platform/device/build identifiers ==="
-            grep -RInE --binary-files=without-match \
-              '(X6728|Hot.?60i|MT6769|mediatek|MTK_PLATFORM|TARGET_BOARD_PLATFORM|CONFIG_MTK)' \
-              "$root/arch/arm64" "$root/drivers" "$root/Documentation/devicetree" \
-              --include='*.mk' --include='*.sh' --include='*.txt' \
-              --include='*.md' --include='Makefile' --include='Kconfig*' \
-              --include='*.config' --include='*.dtsi' --include='*.dts' \
-              --include='*.h' --include='*.c' --include='*.py' 2>/dev/null || true
-          } > artifacts/platform-search.txt
+            echo "Kernel source: android15_kernel_MT6769"
+            echo "Baseline: gki_defconfig"
+            echo "Architecture: arm64"
+            echo "Compiler: LLVM/Clang"
+            echo "KVM requested: CONFIG_KVM=y"
+            echo "KVM_ARM_HOST requested; final value is in config-check.txt"
+            echo "MTK_GZVM requested as module; final value is in config-check.txt"
+            echo "This is an experimental generic build, not a verified X6728 boot image."
+          } > "$GITHUB_WORKSPACE/artifacts/BUILD-INFO.txt"
 
-          find source -type f -path '*/arch/arm64/configs/*' -name '*defconfig' -print | sort > artifacts/defconfigs.txt
-          printf 'Source archive: https://d1wd32b69guoqm.cloudfront.net/opensource/android15_kernel_MT6769.tar.gz\n' > artifacts/build-info.txt
+      - name: Create experimental artifact bundle (not flashable)
+        if: always()
+        run: |
+          set -euxo pipefail
+          mkdir -p artifacts
+          cp -f out/.config artifacts/kernel.config.final 2>/dev/null || true
+          if [ -s artifacts/Image ]; then
+            (
+              cd artifacts
+              zip -9 -r ../experimental-kernel-build.zip                 Image kernel.config kernel.config.final config-check.txt                 BUILD-INFO.txt
+            )
+          fi
+          df -h
 
-      - name: Upload source inspection reports
+      - name: Upload build artifacts
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: hot60i-source-inventory-${{ github.run_number }}
-          path: artifacts/
-          if-no-files-found: error
+          name: x6728-experimental-kernel-kvm-${{ github.run_number }}
+          path: |
+            artifacts/
+            experimental-kernel-build.zip
+            package/modules/
+          if-no-files-found: warn
           retention-days: 14
