@@ -50,7 +50,7 @@ jobs:
           set -euxo pipefail
           make O="$GITHUB_WORKSPACE/out" ARCH=arm64 LLVM=1 gki_defconfig
 
-          scripts/config --file "$GITHUB_WORKSPACE/out/.config"             --enable IKCONFIG             --enable IKCONFIG_PROC             --enable MODULES             --enable MODULE_UNLOAD             --enable VIRTUALIZATION             --enable KVM             --enable KVM_ARM_HOST             --module MTK_GZVM
+          scripts/config --file "$GITHUB_WORKSPACE/out/.config"             --enable IKCONFIG             --enable IKCONFIG_PROC             --enable MODULES             --enable MODULE_UNLOAD             --enable ARCH_MEDIATEK             --enable VIRTUALIZATION             --enable KVM             --enable KVM_ARM_HOST             --module MTK_GZVM
 
           make O="$GITHUB_WORKSPACE/out" ARCH=arm64 LLVM=1 olddefconfig
 
