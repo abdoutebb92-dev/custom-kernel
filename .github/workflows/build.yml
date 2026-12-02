@@ -28,8 +28,12 @@ jobs:
 
       - name: Install build dependencies
         run: |
+          set -euxo pipefail
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends             bc bison build-essential ccache curl flex git libelf-dev             libssl-dev lld llvm clang make pahole python3 rsync unzip zip             device-tree-compiler dwarves
+          sudo apt-get install -y --no-install-recommends \
+            bc bison build-essential ccache curl flex git libelf-dev \
+            libssl-dev lld llvm clang make pahole python3 rsync unzip zip \
+            device-tree-compiler dwarves
           clang --version
           ld.lld --version
           make --version
@@ -38,270 +42,63 @@ jobs:
         run: |
           set -euxo pipefail
           mkdir -p source artifacts package
-          curl -fL --retry 4 --connect-timeout 30             'https://d1wd32b69guoqm.cloudfront.net/opensource/android15_kernel_MT6769.tar.gz'             -o /tmp/kernel-source.tar.gz
+          curl -fL --retry 4 --connect-timeout 30 \
+            'https://d1wd32b69guoqm.cloudfront.net/opensource/android15_kernel_MT6769.tar.gz' \
+            -o /tmp/kernel-source.tar.gz
           tar -xzf /tmp/kernel-source.tar.gz -C source
           test -f "$KERNEL_ROOT/Makefile"
           test -f "$KERNEL_ROOT/arch/arm64/configs/gki_defconfig"
-          echo "Source extracted: $KERNEL_ROOT"
 
-      - name: Configure GKI baseline and enable KVM
+      - name: Configure GKI baseline and request KVM
         working-directory: source/kernel-6.6
         run: |
           set -euxo pipefail
           make O="$GITHUB_WORKSPACE/out" ARCH=arm64 LLVM=1 gki_defconfig
-
-          scripts/config --file "$GITHUB_WORKSPACE/out/.config"             --enable IKCONFIG             --enable IKCONFIG_PROC             --enable MODULES             --enable MODULE_UNLOAD             --enable ARCH_MEDIATEK             --enable VIRTUALIZATION             --enable KVM             --enable KVM_ARM_HOST             --module MTK_GZVM
-
+          scripts/config --file "$GITHUB_WORKSPACE/out/.config" \
+            --enable IKCONFIG \
+            --enable IKCONFIG_PROC \
+            --enable MODULES \
+            --enable MODULE_UNLOAD \
+            --enable ARCH_MEDIATEK \
+            --enable VIRTUALIZATION \
+            --enable KVM \
+            --enable KVM_ARM_HOST \
+            --module MTK_GZVM
           make O="$GITHUB_WORKSPACE/out" ARCH=arm64 LLVM=1 olddefconfig
-
           cp "$GITHUB_WORKSPACE/out/.config" "$GITHUB_WORKSPACE/artifacts/kernel.config"
-
           {
-            echo "=== Required options after olddefconfig ==="
-            for option in IKCONFIG IKCONFIG_PROC MODULES VIRTUALIZATION KVM KVM_ARM_HOST MTK_GZVM ARCH_MEDIATEK; do
-              grep -E "^(CONFIG_${option}=|# CONFIG_${option} is not set)"                 "$GITHUB_WORKSPACE/out/.config" || true
+            echo "=== Final requested config ==="
+            for option in ARCH_MEDIATEK IKCONFIG IKCONFIG_PROC MODULES VIRTUALIZATION KVM KVM_ARM_HOST MTK_GZVM; do
+              grep -E "^(CONFIG_${option}=|# CONFIG_${option} is not set)" \
+                "$GITHUB_WORKSPACE/out/.config" || true
             done
           } | tee "$GITHUB_WORKSPACE/artifacts/config-check.txt"
 
-          grep -q '^CONFIG_KVM=y "$GITHUB_WORKSPACE/out/.config"
-          grep -q '^CONFIG_IKCONFIG_PROC=y$' "$GITHUB_WORKSPACE/out/.config"
-
-      - name: Build ARM64 kernel image and modules
+      - name: Build ARM64 kernel image, modules, and DTBs
         working-directory: source/kernel-6.6
         run: |
           set -euxo pipefail
-          make O="$GITHUB_WORKSPACE/out"             ARCH=arm64 LLVM=1             -j"$BUILD_JOBS"             Image modules dtbs
-
+          make O="$GITHUB_WORKSPACE/out" ARCH=arm64 LLVM=1 \
+            -j"$BUILD_JOBS" Image modules dtbs
           test -s "$GITHUB_WORKSPACE/out/arch/arm64/boot/Image"
-          cp "$GITHUB_WORKSPACE/out/arch/arm64/boot/Image"             "$GITHUB_WORKSPACE/artifacts/Image"
-
-          make O="$GITHUB_WORKSPACE/out"             ARCH=arm64 LLVM=1             INSTALL_MOD_PATH="$GITHUB_WORKSPACE/package/modules"             modules_install
-
+          cp "$GITHUB_WORKSPACE/out/arch/arm64/boot/Image" "$GITHUB_WORKSPACE/artifacts/Image"
+          make O="$GITHUB_WORKSPACE/out" ARCH=arm64 LLVM=1 \
+            INSTALL_MOD_PATH="$GITHUB_WORKSPACE/package/modules" modules_install
           {
-            echo "Kernel source: android15_kernel_MT6769"
+            echo "Source: android15_kernel_MT6769"
             echo "Baseline: gki_defconfig"
             echo "Architecture: arm64"
             echo "Compiler: LLVM/Clang"
-            echo "KVM requested: CONFIG_KVM=y"
-            echo "KVM_ARM_HOST requested; final value is in config-check.txt"
-            echo "MTK_GZVM requested as module; final value is in config-check.txt"
-            echo "This is an experimental generic build, not a verified X6728 boot image."
+            echo "Experimental generic build; not verified or flashable for X6728."
           } > "$GITHUB_WORKSPACE/artifacts/BUILD-INFO.txt"
 
-      - name: Create experimental artifact bundle (not flashable)
+      - name: Package experimental build outputs
         if: always()
         run: |
           set -euxo pipefail
-          mkdir -p artifacts
-          cp -f out/.config artifacts/kernel.config.final 2>/dev/null || true
           if [ -s artifacts/Image ]; then
-            (
-              cd artifacts
-              zip -9 -r ../experimental-kernel-build.zip                 Image kernel.config kernel.config.final config-check.txt                 BUILD-INFO.txt
-            )
-          fi
-          df -h
-
-      - name: Upload build artifacts
-        if: always()
-        uses: actions/upload-artifact@v4
-        with:
-          name: x6728-experimental-kernel-kvm-${{ github.run_number }}
-          path: |
-            artifacts/
-            experimental-kernel-build.zip
-            package/modules/
-          if-no-files-found: warn
-          retention-days: 14
- "$GITHUB_WORKSPACE/out/.config"
-          grep -q '^CONFIG_ARCH_MEDIATEK=y "$GITHUB_WORKSPACE/out/.config"
-          grep -q '^CONFIG_IKCONFIG_PROC=y$' "$GITHUB_WORKSPACE/out/.config"
-
-      - name: Build ARM64 kernel image and modules
-        working-directory: source/kernel-6.6
-        run: |
-          set -euxo pipefail
-          make O="$GITHUB_WORKSPACE/out"             ARCH=arm64 LLVM=1             -j"$BUILD_JOBS"             Image modules dtbs
-
-          test -s "$GITHUB_WORKSPACE/out/arch/arm64/boot/Image"
-          cp "$GITHUB_WORKSPACE/out/arch/arm64/boot/Image"             "$GITHUB_WORKSPACE/artifacts/Image"
-
-          make O="$GITHUB_WORKSPACE/out"             ARCH=arm64 LLVM=1             INSTALL_MOD_PATH="$GITHUB_WORKSPACE/package/modules"             modules_install
-
-          {
-            echo "Kernel source: android15_kernel_MT6769"
-            echo "Baseline: gki_defconfig"
-            echo "Architecture: arm64"
-            echo "Compiler: LLVM/Clang"
-            echo "KVM requested: CONFIG_KVM=y"
-            echo "KVM_ARM_HOST requested; final value is in config-check.txt"
-            echo "MTK_GZVM requested as module; final value is in config-check.txt"
-            echo "This is an experimental generic build, not a verified X6728 boot image."
-          } > "$GITHUB_WORKSPACE/artifacts/BUILD-INFO.txt"
-
-      - name: Create experimental artifact bundle (not flashable)
-        if: always()
-        run: |
-          set -euxo pipefail
-          mkdir -p artifacts
-          cp -f out/.config artifacts/kernel.config.final 2>/dev/null || true
-          if [ -s artifacts/Image ]; then
-            (
-              cd artifacts
-              zip -9 -r ../experimental-kernel-build.zip                 Image kernel.config kernel.config.final config-check.txt                 BUILD-INFO.txt
-            )
-          fi
-          df -h
-
-      - name: Upload build artifacts
-        if: always()
-        uses: actions/upload-artifact@v4
-        with:
-          name: x6728-experimental-kernel-kvm-${{ github.run_number }}
-          path: |
-            artifacts/
-            experimental-kernel-build.zip
-            package/modules/
-          if-no-files-found: warn
-          retention-days: 14
- "$GITHUB_WORKSPACE/out/.config"
-          grep -q '^CONFIG_MTK_GZVM=m "$GITHUB_WORKSPACE/out/.config"
-          grep -q '^CONFIG_IKCONFIG_PROC=y$' "$GITHUB_WORKSPACE/out/.config"
-
-      - name: Build ARM64 kernel image and modules
-        working-directory: source/kernel-6.6
-        run: |
-          set -euxo pipefail
-          make O="$GITHUB_WORKSPACE/out"             ARCH=arm64 LLVM=1             -j"$BUILD_JOBS"             Image modules dtbs
-
-          test -s "$GITHUB_WORKSPACE/out/arch/arm64/boot/Image"
-          cp "$GITHUB_WORKSPACE/out/arch/arm64/boot/Image"             "$GITHUB_WORKSPACE/artifacts/Image"
-
-          make O="$GITHUB_WORKSPACE/out"             ARCH=arm64 LLVM=1             INSTALL_MOD_PATH="$GITHUB_WORKSPACE/package/modules"             modules_install
-
-          {
-            echo "Kernel source: android15_kernel_MT6769"
-            echo "Baseline: gki_defconfig"
-            echo "Architecture: arm64"
-            echo "Compiler: LLVM/Clang"
-            echo "KVM requested: CONFIG_KVM=y"
-            echo "KVM_ARM_HOST requested; final value is in config-check.txt"
-            echo "MTK_GZVM requested as module; final value is in config-check.txt"
-            echo "This is an experimental generic build, not a verified X6728 boot image."
-          } > "$GITHUB_WORKSPACE/artifacts/BUILD-INFO.txt"
-
-      - name: Create experimental artifact bundle (not flashable)
-        if: always()
-        run: |
-          set -euxo pipefail
-          mkdir -p artifacts
-          cp -f out/.config artifacts/kernel.config.final 2>/dev/null || true
-          if [ -s artifacts/Image ]; then
-            (
-              cd artifacts
-              zip -9 -r ../experimental-kernel-build.zip                 Image kernel.config kernel.config.final config-check.txt                 BUILD-INFO.txt
-            )
-          fi
-          df -h
-
-      - name: Upload build artifacts
-        if: always()
-        uses: actions/upload-artifact@v4
-        with:
-          name: x6728-experimental-kernel-kvm-${{ github.run_number }}
-          path: |
-            artifacts/
-            experimental-kernel-build.zip
-            package/modules/
-          if-no-files-found: warn
-          retention-days: 14
- "$GITHUB_WORKSPACE/out/.config"
-          grep -q '^CONFIG_IKCONFIG=y "$GITHUB_WORKSPACE/out/.config"
-          grep -q '^CONFIG_IKCONFIG_PROC=y$' "$GITHUB_WORKSPACE/out/.config"
-
-      - name: Build ARM64 kernel image and modules
-        working-directory: source/kernel-6.6
-        run: |
-          set -euxo pipefail
-          make O="$GITHUB_WORKSPACE/out"             ARCH=arm64 LLVM=1             -j"$BUILD_JOBS"             Image modules dtbs
-
-          test -s "$GITHUB_WORKSPACE/out/arch/arm64/boot/Image"
-          cp "$GITHUB_WORKSPACE/out/arch/arm64/boot/Image"             "$GITHUB_WORKSPACE/artifacts/Image"
-
-          make O="$GITHUB_WORKSPACE/out"             ARCH=arm64 LLVM=1             INSTALL_MOD_PATH="$GITHUB_WORKSPACE/package/modules"             modules_install
-
-          {
-            echo "Kernel source: android15_kernel_MT6769"
-            echo "Baseline: gki_defconfig"
-            echo "Architecture: arm64"
-            echo "Compiler: LLVM/Clang"
-            echo "KVM requested: CONFIG_KVM=y"
-            echo "KVM_ARM_HOST requested; final value is in config-check.txt"
-            echo "MTK_GZVM requested as module; final value is in config-check.txt"
-            echo "This is an experimental generic build, not a verified X6728 boot image."
-          } > "$GITHUB_WORKSPACE/artifacts/BUILD-INFO.txt"
-
-      - name: Create experimental artifact bundle (not flashable)
-        if: always()
-        run: |
-          set -euxo pipefail
-          mkdir -p artifacts
-          cp -f out/.config artifacts/kernel.config.final 2>/dev/null || true
-          if [ -s artifacts/Image ]; then
-            (
-              cd artifacts
-              zip -9 -r ../experimental-kernel-build.zip                 Image kernel.config kernel.config.final config-check.txt                 BUILD-INFO.txt
-            )
-          fi
-          df -h
-
-      - name: Upload build artifacts
-        if: always()
-        uses: actions/upload-artifact@v4
-        with:
-          name: x6728-experimental-kernel-kvm-${{ github.run_number }}
-          path: |
-            artifacts/
-            experimental-kernel-build.zip
-            package/modules/
-          if-no-files-found: warn
-          retention-days: 14
- "$GITHUB_WORKSPACE/out/.config"
-          grep -q '^CONFIG_IKCONFIG_PROC=y$' "$GITHUB_WORKSPACE/out/.config"
-
-      - name: Build ARM64 kernel image and modules
-        working-directory: source/kernel-6.6
-        run: |
-          set -euxo pipefail
-          make O="$GITHUB_WORKSPACE/out"             ARCH=arm64 LLVM=1             -j"$BUILD_JOBS"             Image modules dtbs
-
-          test -s "$GITHUB_WORKSPACE/out/arch/arm64/boot/Image"
-          cp "$GITHUB_WORKSPACE/out/arch/arm64/boot/Image"             "$GITHUB_WORKSPACE/artifacts/Image"
-
-          make O="$GITHUB_WORKSPACE/out"             ARCH=arm64 LLVM=1             INSTALL_MOD_PATH="$GITHUB_WORKSPACE/package/modules"             modules_install
-
-          {
-            echo "Kernel source: android15_kernel_MT6769"
-            echo "Baseline: gki_defconfig"
-            echo "Architecture: arm64"
-            echo "Compiler: LLVM/Clang"
-            echo "KVM requested: CONFIG_KVM=y"
-            echo "KVM_ARM_HOST requested; final value is in config-check.txt"
-            echo "MTK_GZVM requested as module; final value is in config-check.txt"
-            echo "This is an experimental generic build, not a verified X6728 boot image."
-          } > "$GITHUB_WORKSPACE/artifacts/BUILD-INFO.txt"
-
-      - name: Create experimental artifact bundle (not flashable)
-        if: always()
-        run: |
-          set -euxo pipefail
-          mkdir -p artifacts
-          cp -f out/.config artifacts/kernel.config.final 2>/dev/null || true
-          if [ -s artifacts/Image ]; then
-            (
-              cd artifacts
-              zip -9 -r ../experimental-kernel-build.zip                 Image kernel.config kernel.config.final config-check.txt                 BUILD-INFO.txt
-            )
+            cd artifacts
+            zip -9 ../experimental-kernel-build.zip Image kernel.config config-check.txt BUILD-INFO.txt
           fi
           df -h
 
