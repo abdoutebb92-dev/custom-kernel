@@ -27,6 +27,7 @@ jobs:
       - name: Inventory build and device configuration files
         run: |
           set -euo pipefail
+          root=source/kernel-6.6
           {
             echo "=== Extracted top-level entries ==="
             find source -mindepth 1 -maxdepth 2 -print | sort | head -1000
@@ -43,14 +44,37 @@ jobs:
             \) -print | sort | head -10000
           } > artifacts/source-inventory.txt
 
-          # Search text files for device/platform identifiers, skipping binary files.
-          grep -RIlE --binary-files=without-match \
-            '(X6728|Hot.?60i|MT6769|MTK_PLATFORM|TARGET_BOARD_PLATFORM)' \
-            source --include='*.mk' --include='*.sh' --include='*.txt' \
-            --include='*.md' --include='Makefile' --include='Kconfig*' \
-            --include='*.config' --include='*.dtsi' --include='*.dts' \
-            --include='*.h' --include='*.c' --include='*.py' \
-            > artifacts/identifier-match-files.txt || true
+          {
+            echo "=== ARM64 defconfig contents ==="
+            for f in "$root"/arch/arm64/configs/*defconfig; do
+              [ -f "$f" ] || continue
+              echo
+              echo "----- $f -----"
+              cat "$f"
+            done
+            echo
+            echo "=== Top-level build.config contents ==="
+            for f in "$root"/build.config*; do
+              [ -f "$f" ] || continue
+              echo
+              echo "----- $f -----"
+              cat "$f"
+            done
+          } > artifacts/config-contents.txt
+
+          {
+            echo "=== Mediatek-related paths ==="
+            find "$root" -iname '*mediatek*' -o -iname '*mtk*' -o -iname '*mt6769*' | sort | head -5000
+            echo
+            echo "=== References to platform/device/build identifiers ==="
+            grep -RInE --binary-files=without-match \
+              '(X6728|Hot.?60i|MT6769|mediatek|MTK_PLATFORM|TARGET_BOARD_PLATFORM|CONFIG_MTK)' \
+              "$root/arch/arm64" "$root/drivers" "$root/Documentation/devicetree" \
+              --include='*.mk' --include='*.sh' --include='*.txt' \
+              --include='*.md' --include='Makefile' --include='Kconfig*' \
+              --include='*.config' --include='*.dtsi' --include='*.dts' \
+              --include='*.h' --include='*.c' --include='*.py' 2>/dev/null || true
+          } > artifacts/platform-search.txt
 
           find source -type f -path '*/arch/arm64/configs/*' -name '*defconfig' -print | sort > artifacts/defconfigs.txt
           printf 'Source archive: https://d1wd32b69guoqm.cloudfront.net/opensource/android15_kernel_MT6769.tar.gz\n' > artifacts/build-info.txt
