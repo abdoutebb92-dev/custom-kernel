@@ -1,0 +1,92 @@
+name: Hot 60i custom kernel
+
+on:
+  workflow_dispatch:
+    inputs:
+      source_url:
+        description: Git URL of the verified Infinix kernel source
+        required: true
+        type: string
+      source_ref:
+        description: Branch, tag, or commit
+        required: true
+        type: string
+      defconfig:
+        description: Verified device defconfig path/name (without .config)
+        required: true
+        type: string
+      build_target:
+        description: Kernel image target
+        required: true
+        default: Image
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-22.04
+    timeout-minutes: 360
+    steps:
+      - name: Check out workflow repository
+        uses: actions/checkout@v4
+
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends             bc bison build-essential flex git libssl-dev             libelf-dev lz4 python3 rsync cpio pahole             wget unzip zip
+
+      - name: Fetch kernel source
+        env:
+          SOURCE_URL: ${{ inputs.source_url }}
+          SOURCE_REF: ${{ inputs.source_ref }}
+        run: |
+          git clone --filter=blob:none --no-checkout "$SOURCE_URL" kernel
+          git -C kernel checkout --detach "$SOURCE_REF"
+          git -C kernel log -1 --oneline
+          echo "SOURCE_COMMIT=$(git -C kernel rev-parse HEAD)" >> "$GITHUB_ENV"
+
+      - name: Validate requested defconfig
+        env:
+          DEFCONFIG: ${{ inputs.defconfig }}
+        run: |
+          test -f "kernel/arch/arm64/configs/$DEFCONFIG" || {
+            echo "::error::Defconfig not found: arch/arm64/configs/$DEFCONFIG"
+            find kernel/arch/arm64/configs -maxdepth 2 -type f -name '*defconfig' | head -100
+            exit 1
+          }
+
+      - name: Configure baseline
+        run: |
+          cd kernel
+          make O=out ARCH=arm64 ${{ inputs.defconfig }}
+          test -s out/.config
+          cp out/.config ../baseline.config
+
+      - name: Report relevant baseline options
+        run: |
+          grep -E '^(CONFIG_(KVM|VHOST|TUN|NAMESPACES|UTS_NS|IPC_NS|USER_NS|PID_NS|NET_NS|CGROUPS|CGROUP.*|OVERLAY_FS|SECCOMP|VETH|BRIDGE|NETFILTER|EXT4_FS|F2FS_FS))=' baseline.config || true
+
+      - name: Build kernel image
+        run: |
+          cd kernel
+          make -j"$(nproc)" O=out ARCH=arm64 ${{ inputs.build_target }}
+
+      - name: Collect outputs and build metadata
+        if: always()
+        run: |
+          mkdir -p artifacts
+          cp kernel/out/arch/arm64/boot/Image artifacts/ 2>/dev/null || true
+          cp kernel/out/.config artifacts/kernel.config 2>/dev/null || true
+          printf 'Source URL: %s\nSource ref: %s\nCommit: %s\nDefconfig: %s\n'             "${{ inputs.source_url }}" "${{ inputs.source_ref }}" "$SOURCE_COMMIT" "${{ inputs.defconfig }}"             > artifacts/build-info.txt
+          find kernel/out/arch/arm64/boot -maxdepth 2 -type f -name '*.dtb*' -exec cp {} artifacts/ \; 2>/dev/null || true
+
+      - name: Upload build artifacts
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: hot60i-kernel-${{ github.run_number }}
+          path: artifacts/
+          if-no-files-found: warn
+          retention-days: 14
