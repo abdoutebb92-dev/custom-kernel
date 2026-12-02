@@ -1,4 +1,4 @@
-name: Hot 60i custom kernel
+name: Inspect Hot 60i kernel source
 
 on:
   workflow_dispatch:
@@ -7,94 +7,59 @@ permissions:
   contents: read
 
 jobs:
-  inspect-and-build:
+  inspect-source:
     runs-on: ubuntu-22.04
-    timeout-minutes: 360
+    timeout-minutes: 90
     steps:
-      - name: Check out workflow
+      - name: Check out repository
         uses: actions/checkout@v4
-
-      - name: Install build dependencies
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends bc bison build-essential flex git libssl-dev libelf-dev lz4 python3 rsync cpio pahole wget unzip zip device-tree-compiler
 
       - name: Download and extract official source
         run: |
           set -euo pipefail
-          mkdir -p source
+          mkdir -p source artifacts
           curl -fL --retry 3 --connect-timeout 30 \
             'https://d1wd32b69guoqm.cloudfront.net/opensource/android15_kernel_MT6769.tar.gz' \
             -o /tmp/kernel-source.tar.gz
           tar -xzf /tmp/kernel-source.tar.gz -C source
           echo "Archive downloaded and extracted."
-          find source -maxdepth 3 -type f -name Makefile -print | head -50
 
-      - name: Discover device defconfig
-        id: config
+      - name: Inventory build and device configuration files
         run: |
           set -euo pipefail
-          mkdir -p artifacts
+          {
+            echo "=== Extracted top-level entries ==="
+            find source -mindepth 1 -maxdepth 2 -print | sort | head -1000
+            echo
+            echo "=== Defconfig files ==="
+            find source -type f -path '*/arch/arm64/configs/*' -name '*defconfig' -print | sort
+            echo
+            echo "=== Build/configuration files ==="
+            find source -type f \( \
+              -name 'build.config*' -o -name 'BoardConfig*.mk' -o \
+              -name 'Android.mk' -o -name 'Android.bp' -o \
+              -name 'Kconfig*' -o -name '*.config' -o \
+              -name 'Makefile' -o -name '*.mk' \
+            \) -print | sort | head -10000
+          } > artifacts/source-inventory.txt
+
+          # Search text files for device/platform identifiers, skipping binary files.
+          grep -RIlE --binary-files=without-match \
+            '(X6728|Hot.?60i|MT6769|MTK_PLATFORM|TARGET_BOARD_PLATFORM)' \
+            source --include='*.mk' --include='*.sh' --include='*.txt' \
+            --include='*.md' --include='Makefile' --include='Kconfig*' \
+            --include='*.config' --include='*.dtsi' --include='*.dts' \
+            --include='*.h' --include='*.c' --include='*.py' \
+            > artifacts/identifier-match-files.txt || true
+
           find source -type f -path '*/arch/arm64/configs/*' -name '*defconfig' -print | sort > artifacts/defconfigs.txt
-          echo "Available defconfigs:"
-          cat artifacts/defconfigs.txt
-          candidates=$(grep -Ei '(x6728|hot.?60i|mt6769)' artifacts/defconfigs.txt || true)
-          count=$(printf '%s\n' "$candidates" | sed '/^$/d' | wc -l)
-          if [ "$count" -ne 1 ]; then
-            echo "::error::Could not safely select a unique Hot 60i defconfig. Review the uploaded defconfigs.txt and source inventory."
-            exit 1
-          fi
-          config_path=$(printf '%s\n' "$candidates")
-          echo "config_path=$config_path" >> "$GITHUB_OUTPUT"
-          echo "Selected defconfig: $config_path"
+          printf 'Source archive: https://d1wd32b69guoqm.cloudfront.net/opensource/android15_kernel_MT6769.tar.gz\n' > artifacts/build-info.txt
 
-      - name: Configure kernel
-        run: |
-          set -euo pipefail
-          KERNEL_DIR=$(find source -type f -name Makefile -path '*/Makefile' | head -1 | xargs dirname)
-          echo "KERNEL_DIR=$KERNEL_DIR" >> "$GITHUB_ENV"
-          config_rel="${{ steps.config.outputs.config_path }}"
-          config_name=$(basename "$config_rel")
-          make -C "$KERNEL_DIR" O="$KERNEL_DIR/out" ARCH=arm64 "$config_name"
-          test -s "$KERNEL_DIR/out/.config"
-          cp "$KERNEL_DIR/out/.config" artifacts/kernel.config
-
-      - name: Report and enable container options where supported
-        run: |
-          set -euo pipefail
-          cfg="$KERNEL_DIR/out/.config"
-          scripts="$KERNEL_DIR/scripts/config"
-          if [ -x "$scripts" ]; then
-            for option in NAMESPACES UTS_NS IPC_NS USER_NS PID_NS NET_NS CGROUPS CGROUP_CPUACCT CGROUP_DEVICE CGROUP_FREEZER CGROUP_PIDS CGROUP_SCHED MEMCG OVERLAY_FS SECCOMP VETH BRIDGE NETFILTER TUN; do
-              "$scripts" --file "$cfg" --enable "CONFIG_$option" || true
-            done
-            "$scripts" --file "$cfg" --enable CONFIG_KVM || true
-            "$scripts" --file "$cfg" --enable CONFIG_KVM_ARM_HOST || true
-            make -C "$KERNEL_DIR" O="$KERNEL_DIR/out" ARCH=arm64 olddefconfig
-          else
-            echo "scripts/config unavailable; retaining source defconfig."
-          fi
-          cp "$cfg" artifacts/kernel.config
-          grep -E '^(CONFIG_(KVM|KVM_ARM_HOST|VHOST|TUN|NAMESPACES|UTS_NS|IPC_NS|USER_NS|PID_NS|NET_NS|CGROUPS|CGROUP.*|OVERLAY_FS|SECCOMP|VETH|BRIDGE|NETFILTER))=' "$cfg" > artifacts/feature-config-report.txt || true
-
-      - name: Build kernel image
-        run: |
-          set -euo pipefail
-          make -C "$KERNEL_DIR" O="$KERNEL_DIR/out" ARCH=arm64 -j"$(nproc)" Image
-
-      - name: Collect outputs
-        if: always()
-        run: |
-          mkdir -p artifacts
-          cp "$KERNEL_DIR/out/arch/arm64/boot/Image" artifacts/ 2>/dev/null || true
-          find "$KERNEL_DIR/out/arch/arm64/boot" -type f -name '*.dtb*' -exec cp {} artifacts/ \; 2>/dev/null || true
-          printf 'Official source archive: https://d1wd32b69guoqm.cloudfront.net/opensource/android15_kernel_MT6769.tar.gz\n' > artifacts/build-info.txt
-
-      - name: Upload reports and kernel artifacts
+      - name: Upload source inspection reports
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: hot60i-kernel-${{ github.run_number }}
+          name: hot60i-source-inventory-${{ github.run_number }}
           path: artifacts/
-          if-no-files-found: warn
+          if-no-files-found: error
           retention-days: 14
